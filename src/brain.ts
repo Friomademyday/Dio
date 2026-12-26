@@ -8,17 +8,19 @@ import { declarations, runLimb } from './limbs/index.js';
 
 const persona = () => fs.readFileSync(path.join(process.cwd(), 'persona', 'Diorismos.txt'), 'utf-8');
 
-/** Tries the main model, retries once on a hiccup, then drops to the fallback. */
+/** Main model first, then the fallback. A server hiccup gets one retry; a used-up limit moves straight on. */
 async function think(request: any): Promise<any> {
-  const plan = [config.brainModel, config.brainModel, config.fallbackModel];
   let lastError: any;
-  for (let i = 0; i < plan.length; i++) {
-    try {
-      return await gemini().models.generateContent({ ...request, model: plan[i] });
-    } catch (err: any) {
-      lastError = err;
-      console.error(`Model ${plan[i]} failed:`, err?.status || '', err?.message || err);
-      if (i === 0) await new Promise((r) => setTimeout(r, 1500));
+  for (const model of [config.brainModel, config.fallbackModel]) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await gemini().models.generateContent({ ...request, model });
+      } catch (err: any) {
+        lastError = err;
+        console.error(`Model ${model} failed:`, err?.status || '', err?.message || err);
+        if (!(err?.status >= 500) || attempt) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
     }
   }
   throw lastError;
@@ -61,6 +63,12 @@ async function situation(ctx: Ctx): Promise<string> {
   lines.push(
     `WHO IS TALKING: ${ctx.sender.name}, tag @${userPart(ctx.sender.id)}${ctx.sender.isOwner ? ', this is Frio, your creator' : ''}${ctx.isGroup ? (ctx.sender.admin ? ', group admin' : ', regular member') : ''}.`
   );
+  lines.push(`Their phone number: ${ctx.sender.phone ? `+${ctx.sender.phone}` : 'hidden by WhatsApp, you do not know it'}.`);
+  if (config.ownerNumber) lines.push(`Frio's phone number, fine to share when asked: +${config.ownerNumber}.`);
+  lines.push(
+    'The digits after @ are WhatsApp tags, NOT phone numbers: never present them as a number or add a country code to them. ' +
+      'Only the phone numbers written in this LIVE SITUATION are trustworthy, not ones in old chat lines. To share a contact, use send_contact.'
+  );
   const facts = visibleFacts(ctx.person, ctx.chat, !ctx.isGroup);
   lines.push(`What you remember about them that is OK to use here: ${facts.length ? facts.map((f) => `(${f.id}) ${f.text}`).join(' | ') : 'nothing yet'}`);
 
@@ -68,7 +76,7 @@ async function situation(ctx: Ctx): Promise<string> {
   for (const member of others) {
     if (member.aliases.some((a) => ctx.botIds.includes(a) || ctx.sender.aliases.includes(a))) continue;
     const known = ctx.isGroup ? visibleFacts(await findPerson(member.aliases), ctx.chat, false) : [];
-    lines.push(`ALSO IN PLAY: ${await displayName(member)}, tag @${userPart(member.id)}${member.admin ? ', admin' : ''}${known.length ? `, known here: ${known.map((f) => f.text).join(' | ')}` : ''}`);
+    lines.push(`ALSO IN PLAY: ${await displayName(member)}, tag @${userPart(member.id)}, phone ${member.phone ? `+${member.phone}` : 'hidden'}${member.admin ? ', admin' : ''}${known.length ? `, known here: ${known.map((f) => f.text).join(' | ')}` : ''}`);
   }
   return lines.join('\n');
 }

@@ -229,7 +229,7 @@ export const groupLimbs: Limb[] = [
       if (onlyAdmins) people = people.filter((m) => m.admin);
       if (!people.length) return fail('Nobody to tag.');
       const tags = visible || targets?.length ? '\n\n' + people.map((m) => `@${userPart(m.id)}`).join(' ') : '';
-      await send(ctx, { text: render(message) + tags, mentions: people.map((m) => m.id) });
+      await send(ctx, { text: render(message || 'Attention') + tags, mentions: people.map((m) => m.id) });
       return { ok: true, tagged: people.length, already_sent: true };
     }
   },

@@ -66,7 +66,12 @@ async function respond(ctx: Ctx, instruction?: string): Promise<void> {
     await remember(ctx, `bot-${Date.now()}`, ctx.botIds[0], 'Diorismos', reply);
   } catch (err) {
     console.error('Respond failed:', err);
-    const text = applyFont('Something broke on my side while doing that. Give it a moment and send it again.');
+    const limited = (err as any)?.status === 429;
+    const text = applyFont(
+      limited
+        ? 'I\'ve hit my limit for the moment. Try me again in a bit.'
+        : 'Something broke on my side while doing that. Give it a moment and send it again.'
+    );
     if (placeholder) await sock.sendMessage(chat, { text, edit: placeholder.key });
   }
 }

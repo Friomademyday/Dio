@@ -11,9 +11,21 @@ export async function connectStore(): Promise<void> {
   await db.collection('messages').createIndex({ chat: 1, at: -1 });
   await db.collection('messages').createIndex({ at: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 14 });
   await db.collection('jobs').createIndex({ runAt: 1 });
+  await db.collection('handled').createIndex({ at: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 7 });
 }
 
 export const collection = (name: string): any => db.collection(name);
+
+/** Claims a message so it is answered once, across restarts and even if two copies are running. */
+export async function claim(id: string): Promise<boolean> {
+  try {
+    await db.collection('handled').insertOne({ _id: id as any, at: new Date() });
+    return true;
+  } catch (err: any) {
+    if (err?.code === 11000) return false;
+    throw err;
+  }
+}
 
 /* ───────── People ───────── */
 

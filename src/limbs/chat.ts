@@ -1,5 +1,6 @@
 import { proto } from '@whiskeysockets/baileys';
-import { Ctx, userPart, resolveTargets } from '../context.js';
+import { config } from '../config.js';
+import { Ctx, displayName, userPart, resolveTargets } from '../context.js';
 import { render, plain } from '../text.js';
 import { Limb, TARGETS, fail, findMedia, list, pick, send, str } from './types.js';
 
@@ -115,14 +116,34 @@ export const chatLimbs: Limb[] = [
   },
   {
     name: 'send_contact',
-    description: 'Send a contact card.',
-    params: { name: str(), number: str('With country code') },
-    required: ['name', 'number'],
-    async run(ctx, { name, number }) {
-      const n = digits(number);
-      const vcard = `BEGIN:VCARD\nVERSION:3.0\nFN:${String(name).replace(/\n/g, ' ')}\nTEL;type=CELL;waid=${n}:+${n}\nEND:VCARD`;
-      await send(ctx, { contacts: { displayName: name, contacts: [{ vcard }] } });
-      return { ok: true, already_sent: true };
+    description: 'Send a contact card. who = "owner" (Frio), "me", "quoted", an @tag or a name. Use number only when someone typed a real phone number.',
+    params: { who: str(), number: str('A full number with country code that a person typed'), name: str('Name to show on the card') },
+    async run(ctx, { who, number, name }) {
+      let phone = '';
+      let label = name;
+      if (/^(owner|frio)$/i.test(String(who || '').trim())) {
+        if (!config.ownerNumber) return fail('The owner number has not been set.');
+        phone = config.ownerNumber;
+        label ||= 'Frio';
+      } else if (who) {
+        const [person] = await resolveTargets(ctx, [who]);
+        if (!person) return fail('Could not work out who they mean.');
+        if (!person.phone) return fail('WhatsApp hides that number from me. Do not guess it.');
+        phone = person.phone;
+        label ||= await displayName(person);
+      } else {
+        const typed = digits(number);
+        // If an internal tag was passed as a number, swap in that member's real one
+        const member = ctx.members.find((m) => m.aliases.some((a) => userPart(a) === typed));
+        const real = member ? member.phone : typed;
+        if (!real || !(await onWhatsApp(ctx, real))) return fail('That is not a number on WhatsApp. It needs the country code. Do not guess.');
+        phone = real;
+        label ||= `+${real}`;
+      }
+      const clean = String(label).replace(/\n/g, ' ');
+      const vcard = `BEGIN:VCARD\nVERSION:3.0\nFN:${clean}\nTEL;type=CELL;waid=${phone}:+${phone}\nEND:VCARD`;
+      await send(ctx, { contacts: { displayName: clean, contacts: [{ vcard }] } });
+      return { ok: true, already_sent: true, number: `+${phone}` };
     }
   },
   {
@@ -159,7 +180,7 @@ export const chatLimbs: Limb[] = [
       const [person] = await resolveTargets(ctx, targets);
       if (!person) return fail('Who?');
       await ctx.sock.updateBlockStatus(person.id, action);
-      return { ok: true, [action]: userPart(person.id) };
+      return { ok: true, [action]: await displayName(person) };
     }
   },
   {

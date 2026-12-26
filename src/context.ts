@@ -135,9 +135,10 @@ export async function buildContext(sock: any, msg: any): Promise<Ctx | null> {
       ctx.sender = { ...ctx.sender, id: found.id, aliases, phone: phoneOf(aliases), admin: found.admin };
     }
   }
-  ctx.sender.isOwner = isOwnerMember(ctx.sender);
   ctx.person = await touchPerson(ctx.sender.aliases, ctx.sender.name, ctx.sender.phone);
-  ctx.sender.name = ctx.person.nickname || ctx.sender.name || `+${ctx.sender.phone}`;
+  ctx.sender.phone ||= ctx.person.phone || '';
+  ctx.sender.isOwner = isOwnerMember(ctx.sender);
+  ctx.sender.name = ctx.person.nickname || ctx.sender.name || (ctx.sender.phone ? `+${ctx.sender.phone}` : 'this person');
 
   const info = contextInfoOf(body);
   ctx.mentions = (info?.mentionedJid || []).map((j: string) => memberFor(ctx.members, j)).filter(Boolean) as Member[];

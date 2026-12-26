@@ -106,7 +106,9 @@ export async function runBrain(ctx: Ctx, instruction?: string): Promise<string> 
   const generation = {
     systemInstruction: `${persona()}\n\n=== LIVE SITUATION ===\n${await situation(ctx)}`,
     tools: [{ functionDeclarations: declarations }],
-    maxOutputTokens: 8192
+    maxOutputTokens: 8192,
+    // A call that hangs would leave the placeholder frozen
+    httpOptions: { timeout: 60000 }
   };
 
   for (let step = 0; step < 10; step++) {
@@ -120,6 +122,7 @@ export async function runBrain(ctx: Ctx, instruction?: string): Promise<string> 
     for (const call of calls) {
       const result = await runLimb(ctx, call.name, call.args || {});
       console.log(`[limb] ${call.name} -> ${result.ok ? 'ok' : result.error}`);
+      if (result.ok) ((ctx as any).actions ||= []).push(call.name);
       results.push({ functionResponse: { ...(call.id ? { id: call.id } : {}), name: call.name, response: result } });
     }
     contents.push({ role: 'user', parts: results });

@@ -5,6 +5,7 @@ import path from 'path';
 import sharp from 'sharp';
 import webp from 'node-webpmux';
 import { config, gemini } from '../config.js';
+import { BRITISH_VOICES, speak } from '../voice.js';
 import { render } from '../text.js';
 import { Limb, fail, findMedia, pick, send, str } from './types.js';
 
@@ -52,25 +53,24 @@ async function stickerise(buffer: Buffer, animated: boolean): Promise<Buffer> {
 
 const partsOf = (response: any): any[] => response.candidates?.[0]?.content?.parts || [];
 
-async function paint(prompt: string, source?: { buffer: Buffer; mimetype: string }): Promise<Buffer | null> {
-  const parts: any[] = [{ text: prompt }];
-  if (source) parts.push({ inlineData: { mimeType: source.mimetype.split(';')[0], data: source.buffer.toString('base64') } });
-  let lastError: any;
-  for (const model of [config.imageModel, config.imageFallbackModel]) {
-    try {
-      const response = await gemini().models.generateContent({
-        model,
-        contents: [{ role: 'user', parts }],
-        config: { responseModalities: ['TEXT', 'IMAGE'] }
-      });
-      const image = partsOf(response).find((p) => p.inlineData);
-      return image ? Buffer.from(image.inlineData.data, 'base64') : null;
-    } catch (err) {
-      lastError = err;
-      console.error(`Image model ${model} failed:`, err);
+/** New images come from Cloudflare Workers AI (FLUX schnell), so they never touch the brain's limits. */
+async function paint(prompt: string): Promise<Buffer> {
+  if (!config.cfAccountId || !config.cfToken) throw new Error('Image making has not been set up yet.');
+  const response = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${config.cfAccountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+    {
+      method: 'POST',
+      headers: { authorization: `Bearer ${config.cfToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: prompt.slice(0, 2048), steps: 6 }),
+      signal: AbortSignal.timeout(90000)
     }
+  );
+  const data: any = await response.json().catch(() => ({}));
+  if (!response.ok || !data.result?.image) {
+    console.error('Image service failed:', response.status, JSON.stringify(data.errors || data));
+    throw new Error('Image making is unavailable right now.');
   }
-  throw lastError;
+  return Buffer.from(data.result.image, 'base64');
 }
 
 async function research(prompt: string, tool: any): Promise<{ answer: string; sources: string[] }> {
@@ -82,14 +82,11 @@ async function research(prompt: string, tool: any): Promise<{ answer: string; so
 export const mediaLimbs: Limb[] = [
   {
     name: 'generate_image',
-    description: 'Create a new image, or edit the attached/replied image, and send it. Set send=false only if it is just for a profile picture.',
-    params: { prompt: str('Detailed description or edit instruction'), edit: { type: 'boolean' }, caption: str(), send: { type: 'boolean' } },
+    description: 'Create a new image from a description and send it. It cannot edit existing photos. Set send=false only if it is just for a profile picture.',
+    params: { prompt: str('Detailed description of the picture, in English'), caption: str(), send: { type: 'boolean' } },
     required: ['prompt'],
     async run(ctx, args) {
-      const source = args.edit ? await findMedia(ctx, ['image', 'sticker']) : null;
-      if (args.edit && !source) return fail('No image to edit. Ask them to send or reply to one.');
-      const image = await paint(args.prompt, source || undefined);
-      if (!image) return fail('The image model returned no picture, probably declined the request.');
+      const image = await paint(args.prompt);
       ctx.lastImage = image;
       if (args.send !== false) await send(ctx, { image, ...(args.caption ? { caption: render(args.caption) } : {}) });
       return { ok: true, image_ready: true, already_sent: args.send !== false };
@@ -97,21 +94,12 @@ export const mediaLimbs: Limb[] = [
   },
   {
     name: 'send_voice_note',
-    description: 'Speak as a WhatsApp voice note. The text is read aloud word for word, so write it the way people talk, with no formatting.',
-    params: { text: str(), style: str('Short delivery note such as "warm and relaxed"'), voice: str('Prebuilt voice name, only if they ask') },
+    description: 'Speak as a WhatsApp voice note. The text is read aloud word for word, so write it the way people talk, in English, with no formatting or emoji.',
+    params: { text: str(), voice: pick(...BRITISH_VOICES) },
     required: ['text'],
-    async run(ctx, { text, style, voice }) {
-      const part: any = { text: String(text).replace(/[*_~`>#]/g, '') };
-      if (style) part.speechMetadata = { style };
-      const response = await gemini().models.generateContent({
-        model: config.ttsModel,
-        contents: [{ role: 'user', parts: [part] }],
-        config: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { voice: voice || config.ttsVoice } } }
-      });
-      const audio = partsOf(response).find((p) => p.inlineData)?.inlineData;
-      if (!audio) return fail('No audio came back from the voice model.');
-      const raw = /l16|pcm/i.test(audio.mimeType || '') ? ['-f', 's16le', '-ar', '24000', '-ac', '1'] : [];
-      const opus = await ffmpeg(Buffer.from(audio.data, 'base64'), 'ogg', VOICE_ARGS, raw);
+    async run(ctx, { text, voice }) {
+      const speech = await speak(text, voice);
+      const opus = await ffmpeg(speech.pcm, 'ogg', VOICE_ARGS, ['-f', 'f32le', '-ar', String(speech.rate), '-ac', '1']);
       await send(ctx, { audio: opus, mimetype: 'audio/ogg; codecs=opus', ptt: true });
       return { ok: true, already_sent: true };
     }

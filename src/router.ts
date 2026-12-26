@@ -1,7 +1,7 @@
 import { config } from './config.js';
 import { Ctx, buildContext, content, displayName, forgetGroup, groupInfo, isSelf, loadGroup, memberFor, textOf, toMember, userPart } from './context.js';
 import { runBrain } from './brain.js';
-import { collection, getSettings, logLine } from './store.js';
+import { claim, collection, getSettings, logLine } from './store.js';
 import { applyFont, plain, render } from './text.js';
 
 const PLACEHOLDER = '_𝖣𝗂𝗈𝗋𝗂𝗌𝗆izing..._';
@@ -9,6 +9,8 @@ const WHATSAPP_LINK = /(chat\.whatsapp\.com\/[A-Za-z0-9]{15,}|whatsapp\.com\/cha
 const ANY_LINK = /(https?:\/\/|www\.)\S+|chat\.whatsapp\.com\/\S+|wa\.me\/\S+/i;
 
 const seen = new Set<string>();
+/** Shows in the logs which copy of the app handled what. */
+const INSTANCE = Math.random().toString(36).slice(2, 6);
 const queues = new Map<string, Promise<void>>();
 
 /** One chat is handled in order; different chats run side by side. */
@@ -33,6 +35,13 @@ async function remember(ctx: Ctx, msgId: string, sender: string, name: string, t
   if (text) await logLine({ chat: ctx.chat, msgId, sender, name, text: plain(text).slice(0, 1000), at: new Date() });
 }
 
+/** The note kept in chat memory, so a finished request is never mistaken for a pending one. */
+function record(ctx: Ctx, reply: string): string {
+  const request = plain(ctx.text || '[media]').slice(0, 80);
+  const actions: string[] = (ctx as any).actions || [];
+  return `(answered ${ctx.sender.name}'s "${request}"${actions.length ? `, done: ${actions.join(', ')}` : ''}) ${reply}`.trim();
+}
+
 async function respond(ctx: Ctx, instruction?: string): Promise<void> {
   const { sock, chat } = ctx;
   const quoted = ctx.msg ? { quoted: ctx.msg } : {};
@@ -49,7 +58,7 @@ async function respond(ctx: Ctx, instruction?: string): Promise<void> {
       if (!ctx.delivered) reply = 'Done.';
       else {
         if (placeholder) await sock.sendMessage(chat, { delete: placeholder.key });
-        await remember(ctx, `bot-${Date.now()}`, ctx.botIds[0], 'Diorismos', '[sent what was asked]');
+        await remember(ctx, `bot-${Date.now()}`, ctx.botIds[0], 'Diorismos', record(ctx, ''));
         return;
       }
     }
@@ -63,7 +72,7 @@ async function respond(ctx: Ctx, instruction?: string): Promise<void> {
       if (placeholder) await sock.sendMessage(chat, { delete: placeholder.key });
       await sock.sendMessage(chat, { text, mentions }, quoted);
     }
-    await remember(ctx, `bot-${Date.now()}`, ctx.botIds[0], 'Diorismos', reply);
+    await remember(ctx, `bot-${Date.now()}`, ctx.botIds[0], 'Diorismos', record(ctx, reply));
   } catch (err) {
     console.error('Respond failed:', err);
     const limited = (err as any)?.status === 429;
@@ -150,11 +159,17 @@ export function attach(sock: any): void {
       const chat = msg.key?.remoteJid;
       if (!chat || !msg.message || msg.key.fromMe) continue;
       const id = `${chat}|${msg.key.id}`;
-      const age = Date.now() / 1000 - Number(msg.messageTimestamp || 0);
-      if (seen.has(id) || age > 180) continue;
+      // The timestamp can arrive as a number or as a 64-bit object
+      const stamp: any = msg.messageTimestamp;
+      const sentAt = Number(stamp?.toNumber ? stamp.toNumber() : stamp);
+      if (seen.has(id) || !sentAt || Date.now() / 1000 - sentAt > 180) continue;
       seen.add(id);
       if (seen.size > 2000) seen.delete(seen.values().next().value as string);
-      enqueue(chat, () => handle(sock, msg));
+      enqueue(chat, async () => {
+        if (!(await claim(id))) return console.log(`[${INSTANCE}] ${msg.key.id} already handled, skipped`);
+        console.log(`[${INSTANCE}] handling ${msg.key.id}`);
+        await handle(sock, msg);
+      });
     }
   });
 

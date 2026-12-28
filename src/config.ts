@@ -22,6 +22,10 @@ export const config = {
   cfToken: env('CF_API_TOKEN'),
   voiceName: env('VOICE_NAME', 'bf_emma'),
   voiceSpeed: Number(env('VOICE_SPEED', '1')) || 1,
+  // Nightly window with no model or image calls. Set QUIET_START=off to disable
+  quietStart: env('QUIET_START', '23:30'),
+  quietEnd: env('QUIET_END', '05:00'),
+  quietTimezone: env('QUIET_TIMEZONE', 'Africa/Lagos'),
   port: Number(env('PORT', '3000'))
 };
 

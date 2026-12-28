@@ -4,6 +4,10 @@ dotenv.config();
 
 const env = (key: string, fallback = '') => (process.env[key] || fallback).trim();
 const digits = (value: string) => value.replace(/\D/g, '');
+const intEnv = (key: string, fallback: number) => {
+  const n = Number(env(key, String(fallback)));
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+};
 
 export const config = {
   geminiKey: env('GEMINI_API_KEY'),
@@ -26,6 +30,9 @@ export const config = {
   quietStart: env('QUIET_START', '23:30'),
   quietEnd: env('QUIET_END', '05:00'),
   quietTimezone: env('QUIET_TIMEZONE', 'Africa/Lagos'),
+  // Selective group-reply limits for non-admin members
+  memberCooldown: intEnv('MEMBER_COOLDOWN_SECONDS', 90),
+  memberBudget: intEnv('MEMBER_REPLIES_PER_10_MIN', 6),
   port: Number(env('PORT', '3000'))
 };
 

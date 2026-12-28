@@ -46,10 +46,17 @@ async function respond(ctx: Ctx, instruction?: string): Promise<void> {
   const { sock, chat } = ctx;
   const quoted = ctx.msg ? { quoted: ctx.msg } : {};
   let placeholder: any;
+  let typing: any;
   try {
     if (ctx.msg) {
       await sock.readMessages([ctx.msg.key]);
-      placeholder = await sock.sendMessage(chat, { text: PLACEHOLDER }, quoted);
+      // Groups get the "typing..." indicator, which can never pile up as messages
+      if (!ctx.isGroup) placeholder = await sock.sendMessage(chat, { text: PLACEHOLDER }, quoted);
+      else {
+        const show = () => sock.sendPresenceUpdate('composing', chat).catch(() => undefined);
+        await show();
+        typing = setInterval(show, 8000);
+      }
     }
     let reply = await runBrain(ctx, instruction);
     if (/^\[?silent\]?$/i.test(reply)) reply = '';
@@ -82,6 +89,11 @@ async function respond(ctx: Ctx, instruction?: string): Promise<void> {
         : 'Something broke on my side while doing that. Give it a moment and send it again.'
     );
     if (placeholder) await sock.sendMessage(chat, { text, edit: placeholder.key });
+  } finally {
+    if (typing) {
+      clearInterval(typing);
+      await sock.sendPresenceUpdate('paused', chat).catch(() => undefined);
+    }
   }
 }
 

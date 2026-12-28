@@ -60,6 +60,34 @@ export async function announceQuiet(sock: any, now = new Date()): Promise<void> 
   for (const chat of chats) await quietNotice(sock, chat, q.night);
 }
 
+const FILLER = /^(lo+l|lma+o+|ok(ay)?|k|y(es|eah|h|up)?|no+|nah|true|fr|facts|damn|bro|(ha){2,}h?|wow|nice|cool|bet|xd|w|l)$/i;
+const lastReply = new Map<string, number>();
+const groupReplies = new Map<string, number[]>();
+
+/** Decides which messages are worth a model call. Plain code, so deciding costs nothing. */
+function worthAnswering(ctx: Ctx): boolean {
+  if (!ctx.isGroup || ctx.sender.isOwner || ctx.sender.admin) return true;
+
+  const spoken = plain(ctx.text).toLowerCase();
+  const calledOut =
+    ctx.mentions.some((m) => isSelf(ctx, m)) || config.botNames.some((name) => spoken.includes(name));
+  const words = spoken.replace(/@\d+/g, '').replace(/[^\p{L}\p{N}?\s]/gu, '').trim();
+  // Stickers, emoji and one-word reactions aimed at her get left alone
+  if (!calledOut && (!words || FILLER.test(words))) return false;
+  // A reply that neither calls her nor asks anything is answered about half the time
+  if (!calledOut && !words.includes('?') && Math.random() < 0.5) return false;
+
+  const now = Date.now();
+  const person = `${ctx.chat}|${ctx.sender.id}`;
+  if (now - (lastReply.get(person) || 0) < config.memberCooldown * 1000) return false;
+  const recent = (groupReplies.get(ctx.chat) || []).filter((at) => now - at < 600000);
+  if (recent.length >= config.memberBudget) return false;
+
+  lastReply.set(person, now);
+  groupReplies.set(ctx.chat, [...recent, now]);
+  return true;
+}
+
 /** Turns @numbers in a reply into real, tappable mentions. */
 function mentionsIn(ctx: Ctx, text: string): string[] {
   const tags = [...text.matchAll(/@(\d{6,})/g)].map((m) => m[1]);
@@ -121,6 +149,11 @@ async function respond(ctx: Ctx, instruction?: string): Promise<void> {
   } catch (err) {
     console.error('Respond failed:', err);
     const limited = (err as any)?.status === 429;
+    // Only Frio is told about limits. Everyone else just gets silence.
+    if (limited && !ctx.sender.isOwner) {
+      if (placeholder) await sock.sendMessage(chat, { delete: placeholder.key });
+      return;
+    }
     const text = applyFont(
       limited
         ? 'I\'ve hit my limit for the moment. Try me again in a bit.'
@@ -160,6 +193,7 @@ async function handle(sock: any, msg: any): Promise<void> {
 
   const q = quiet();
   if (q.on) return quietNotice(sock, ctx.chat, q.night, { quoted: msg });
+  if (!worthAnswering(ctx)) return;
 
   await respond(ctx);
 }

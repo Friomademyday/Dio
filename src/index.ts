@@ -2,7 +2,7 @@ import http from 'http';
 import { assertConfig, config } from './config.js';
 import { connectStore } from './store.js';
 import { connect, status } from './connection.js';
-import { attach, runDueJobs } from './router.js';
+import { announceQuiet, attach, quiet, runDueJobs } from './router.js';
 import { runDueErrands } from './limbs/memory.js';
 
 async function main(): Promise<void> {
@@ -28,8 +28,12 @@ async function main(): Promise<void> {
     if (busy || status.connection !== 'online') return;
     busy = true;
     try {
-      await runDueJobs(current);
-      await runDueErrands(current);
+      // Reminders and nudges wait until she is back
+      if (quiet().on) await announceQuiet(current);
+      else {
+        await runDueJobs(current);
+        await runDueErrands(current);
+      }
     } catch (err) {
       console.error('Scheduler failed:', err);
     } finally {

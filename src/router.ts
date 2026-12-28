@@ -1,6 +1,7 @@
 import { config } from './config.js';
 import { Ctx, buildContext, content, displayName, forgetGroup, groupInfo, isSelf, loadGroup, memberFor, textOf, toMember, userPart } from './context.js';
 import { runBrain } from './brain.js';
+import { errandFor, heardBack } from './limbs/memory.js';
 import { claim, collection, getSettings, logLine } from './store.js';
 import { applyFont, plain, render } from './text.js';
 
@@ -115,7 +116,9 @@ async function handle(sock: any, msg: any): Promise<void> {
   await remember(ctx, msg.key.id, ctx.sender.id, ctx.sender.name, [attachment ? `[${attachment}]` : '', ctx.text].join(' ').trim());
 
   if (!ctx.addressed) return;
-  if (!ctx.isGroup && config.dmMode === 'owner' && !ctx.sender.isOwner) return;
+  const errand = await errandFor(ctx);
+  if (errand) await heardBack(errand);
+  if (!ctx.isGroup && config.dmMode === 'owner' && !ctx.sender.isOwner && !errand) return;
   if (!ctx.text && !attachment) return;
 
   await respond(ctx);

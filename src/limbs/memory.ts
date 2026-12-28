@@ -1,5 +1,7 @@
+import { config } from '../config.js';
 import { resolveTargets, Ctx, displayName } from '../context.js';
-import { addFact, collection, removeFact, setNickname } from '../store.js';
+import { addFact, collection, findPerson, logLine, removeFact, setNickname, touchPerson } from '../store.js';
+import { plain, render } from '../text.js';
 import { Limb, fail, pick, str } from './types.js';
 
 /** Who a memory is about. In a DM you can only write about the person you are talking to. */
@@ -81,3 +83,146 @@ export const memoryLimbs: Limb[] = [
     }
   }
 ];
+
+/* Errands: the owner sends her to talk to someone, and she remembers why when they answer. */
+
+const HOUR = 3600000;
+const DAILY_LIMIT = 10;
+const digits = (v: any) => String(v || '').replace(/\D/g, '');
+const ownerJid = () => `${config.ownerNumber}@s.whatsapp.net`;
+
+async function note(chat: string, text: string): Promise<void> {
+  await logLine({ chat, msgId: `errand-${Date.now()}`, sender: 'diorismos', name: 'Diorismos', text: plain(text), at: new Date() });
+}
+
+/** Reports always go to the owner's private chat, whatever chat the errand started in. */
+async function tellOwner(sock: any, errand: any, text: string): Promise<void> {
+  const chat = errand?.reportTo || ownerJid();
+  await sock.sendMessage(chat, { text: render(text) });
+  await note(chat, `(errand with ${errand.name}) ${text}`);
+}
+
+/** The open errand for whoever is talking to her privately, if any. */
+export async function errandFor(ctx: Ctx): Promise<any> {
+  if (ctx.isGroup) return null;
+  return collection('errands').findOne({ aliases: { $in: ctx.sender.aliases }, status: 'open' });
+}
+
+/** They answered, so no nudge is needed. */
+export async function heardBack(errand: any): Promise<void> {
+  await collection('errands').updateOne({ _id: errand._id }, { $set: { nudgeAt: null, replied: true } });
+}
+
+/** One gentle nudge when someone goes quiet, then she gives up and says so. */
+export async function runDueErrands(sock: any): Promise<void> {
+  const due = await collection('errands').find({ status: 'open', nudgeAt: { $lte: new Date() } }).limit(5).toArray();
+  for (const errand of due) {
+    // A null date also matches "less than or equal" in some stores
+    if (!errand.nudgeAt) continue;
+    if (!errand.nudged) {
+      const text = 'Hey, just checking you saw my message.';
+      await sock.sendMessage(errand.jid, { text: render(text) });
+      await note(errand.jid, text);
+      await collection('errands').updateOne({ _id: errand._id }, { $set: { nudged: true, nudgeAt: new Date(Date.now() + 12 * HOUR) } });
+    } else {
+      await collection('errands').updateOne({ _id: errand._id }, { $set: { status: 'no_reply', nudgeAt: null } });
+      await tellOwner(sock, errand, `${errand.name} hasn't answered, even after a nudge. I've left it there.`);
+    }
+  }
+}
+
+/** A typed number, or someone she remembers by name. */
+async function findTarget(ctx: Ctx, who: string): Promise<{ phone: string; name: string } | { problem: string }> {
+  const typed = digits(who);
+  if (typed.length >= 8 && !/[a-z]/i.test(who)) {
+    const known = await findPerson([`${typed}@s.whatsapp.net`]);
+    return { phone: typed, name: known?.nickname || known?.name || `+${typed}` };
+  }
+  const wanted = plain(who).toLowerCase().trim();
+  const people = await collection('users').find({}).toArray();
+  const hits = people.filter((p: any) => p.phone && [p.nickname, p.name].some((n) => n && plain(n).toLowerCase().includes(wanted)));
+  if (hits.length === 1) return { phone: hits[0].phone, name: hits[0].nickname || hits[0].name };
+  if (!hits.length) return { problem: `I don't have a number for anyone called ${who}. Ask for it.` };
+  const options = hits.slice(0, 6).map((p: any) => `${p.nickname || p.name} (ending ${p.phone.slice(-4)}${ctx.isGroup ? '' : `, +${p.phone}`})`);
+  return { problem: `More than one match, ask which: ${options.join('; ')}` };
+}
+
+export const errandLimbs: Limb[] = [
+  {
+    name: 'run_errand',
+    description: 'Owner only. Privately message one person for Frio and follow the conversation until the goal is met.',
+    params: {
+      who: str('A name you remember, or a phone number with country code'),
+      goal: str('What you must find out or get across, with every detail you will need later'),
+      opening_message: str('The first text to them, in your own voice, saying you are Diorismos and that Frio asked you to reach out')
+    },
+    required: ['who', 'goal', 'opening_message'],
+    who: 'owner',
+    async run(ctx, { who, goal, opening_message }) {
+      const target = await findTarget(ctx, String(who));
+      if ('problem' in target) return fail(target.problem);
+      const today = await collection('errands').countDocuments({ createdAt: { $gte: new Date(Date.now() - 24 * HOUR) } });
+      if (today >= DAILY_LIMIT) return fail(`That is already ${DAILY_LIMIT} errands in a day. More risks the number being banned.`);
+
+      const [hit] = (await ctx.sock.onWhatsApp(`${target.phone}@s.whatsapp.net`)) || [];
+      if (!hit?.exists) return fail('That number is not on WhatsApp.');
+      const aliases = [...new Set([hit.jid, `${target.phone}@s.whatsapp.net`])];
+      const person: any = await touchPerson(aliases, '', target.phone);
+      if (person.noErrands) return fail(`${target.name} asked not to be messaged.`);
+
+      await ctx.sock.sendMessage(hit.jid, { text: render(opening_message) });
+      await note(hit.jid, opening_message);
+      // A newer errand to the same person replaces the old one
+      await collection('errands').updateOne({ jid: hit.jid, status: 'open' }, { $set: { status: 'replaced' } });
+      await collection('errands').insertOne({
+        _id: Math.random().toString(36).slice(2, 8),
+        jid: hit.jid,
+        aliases: [...new Set([...aliases, ...(person.aliases || [])])],
+        name: target.name,
+        goal: String(goal).slice(0, 800),
+        opening: String(opening_message).slice(0, 800),
+        reportTo: ctx.isGroup ? ownerJid() : ctx.chat,
+        status: 'open',
+        createdAt: new Date(),
+        nudgeAt: new Date(Date.now() + 6 * HOUR)
+      });
+      return { ok: true, sent_to: target.name };
+    }
+  },
+  {
+    name: 'errand_report',
+    description: 'Only inside an errand chat. Send Frio an update or question. done=true when the goal is met, refused, or they want you to stop.',
+    params: { message: str('What Frio needs to know'), done: { type: 'boolean' }, they_want_no_more_messages: { type: 'boolean' } },
+    required: ['message', 'done'],
+    async run(ctx, { message, done, they_want_no_more_messages }) {
+      const errand = await errandFor(ctx);
+      if (!errand) return fail('There is no errand in this chat.');
+      await tellOwner(ctx.sock, errand, `About ${errand.name}: ${message}`);
+      if (done || they_want_no_more_messages) {
+        await collection('errands').updateOne({ _id: errand._id }, { $set: { status: 'done', nudgeAt: null } });
+      }
+      if (they_want_no_more_messages) {
+        const person: any = await findPerson(ctx.sender.aliases);
+        if (person) await collection('users').updateOne({ _id: person._id }, { $set: { noErrands: true } });
+      }
+      return { ok: true, frio_told: true };
+    }
+  },
+  {
+    name: 'manage_errands',
+    description: 'Owner only. List or cancel errands.',
+    params: { action: { type: 'string', enum: ['list', 'cancel'] }, id: str() },
+    required: ['action'],
+    who: 'owner',
+    async run(ctx, { action, id }) {
+      if (action === 'cancel') {
+        await collection('errands').updateOne({ _id: id }, { $set: { status: 'cancelled', nudgeAt: null } });
+        return { ok: true };
+      }
+      const rows = await collection('errands').find({}).sort({ createdAt: -1 }).limit(10).toArray();
+      return { ok: true, errands: rows.map((e: any) => ({ id: e._id, with: ctx.isGroup ? 'someone' : e.name, status: e.status, goal: ctx.isGroup ? 'private' : e.goal })) };
+    }
+  }
+];
+
+memoryLimbs.push(...errandLimbs);

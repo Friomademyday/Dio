@@ -23,6 +23,43 @@ function enqueue(chat: string, job: () => Promise<void>): void {
   queues.set(chat, next);
 }
 
+const minutes = (time: string) => {
+  const [h, m] = time.split(':').map(Number);
+  return h * 60 + (m || 0);
+};
+
+/** Says whether it is quiet hours, how far into them we are, and which night this is. */
+export function quiet(now = new Date()): { on: boolean; since: number; night: string } {
+  const off = { on: false, since: 0, night: '' };
+  if (!/^\d{1,2}(:\d\d)?$/.test(config.quietStart)) return off;
+  const timeZone = config.quietTimezone;
+  const clock = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
+  const [start, end, at] = [minutes(config.quietStart), minutes(config.quietEnd), minutes(clock)];
+  const length = (end - start + 1440) % 1440;
+  const since = (at - start + 1440) % 1440;
+  if (since >= length) return off;
+  const night = new Intl.DateTimeFormat('en-CA', { timeZone }).format(new Date(now.getTime() - since * 60000));
+  return { on: true, since, night };
+}
+
+/** Fixed text, no model involved, and at most once per chat per night. */
+async function quietNotice(sock: any, chat: string, night: string, options: any = {}): Promise<void> {
+  if (!(await claim(`quiet|${chat}|${night}`))) return;
+  const zone = config.quietTimezone === 'Africa/Maputo' ? 'CAT' : config.quietTimezone;
+  const text = `Scheduled maintenance from ${config.quietStart} to ${config.quietEnd} (${zone}). I'll be back at ${config.quietEnd}.`;
+  await sock.sendMessage(chat, { text: render(text) }, options);
+}
+
+/** As the window opens, tell the chats she was just talking in. */
+export async function announceQuiet(sock: any, now = new Date()): Promise<void> {
+  const q = quiet(now);
+  if (!q.on || q.since > 5) return;
+  const self = `${userPart(sock.user?.id)}@s.whatsapp.net`;
+  const since = new Date(now.getTime() - (q.since + 30) * 60000);
+  const chats: string[] = await collection('messages').distinct('chat', { sender: self, at: { $gte: since } });
+  for (const chat of chats) await quietNotice(sock, chat, q.night);
+}
+
 /** Turns @numbers in a reply into real, tappable mentions. */
 function mentionsIn(ctx: Ctx, text: string): string[] {
   const tags = [...text.matchAll(/@(\d{6,})/g)].map((m) => m[1]);
@@ -120,6 +157,9 @@ async function handle(sock: any, msg: any): Promise<void> {
   if (errand) await heardBack(errand);
   if (!ctx.isGroup && config.dmMode === 'owner' && !ctx.sender.isOwner && !errand) return;
   if (!ctx.text && !attachment) return;
+
+  const q = quiet();
+  if (q.on) return quietNotice(sock, ctx.chat, q.night, { quoted: msg });
 
   await respond(ctx);
 }

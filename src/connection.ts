@@ -53,6 +53,14 @@ async function mongoAuthState() {
   return {
     state: { creds, keys: makeCacheableSignalKeyStore(keys as any, logger as any) },
     saveCreds: () => write('creds', creds),
+    /** Drops one contact's broken encryption sessions so fresh ones get negotiated. */
+    resetSessions: async (keyStore: any, user: string) => {
+      const rows = await auth.find({ _id: { $regex: `^session-${user}[._]` } }).toArray();
+      const gone: any = {};
+      for (const row of rows) gone[String(row._id).slice('session-'.length)] = null;
+      if (rows.length) await keyStore.set({ session: gone });
+      return rows.length;
+    },
     wipe: () => auth.deleteMany({})
   };
 }
@@ -61,7 +69,7 @@ export async function connect(onSocket: (sock: any) => void): Promise<void> {
   let attempts = 0;
 
   const start = async (): Promise<void> => {
-    const { state, saveCreds, wipe } = await mongoAuthState();
+    const { state, saveCreds, wipe, resetSessions } = await mongoAuthState();
     let version: any;
     try {
       version = (await fetchLatestBaileysVersion()).version;
@@ -83,7 +91,9 @@ export async function connect(onSocket: (sock: any) => void): Promise<void> {
     const rawSend = sock.sendMessage.bind(sock);
     sock.sendMessage = async (...args: any[]) => {
       const sent = await rawSend(...args);
-      if (sent?.key?.id && sent.message) {
+      // A placeholder is never worth re-sending later
+      const isPlaceholder = String(args[1]?.text || '').includes('izing...');
+      if (sent?.key?.id && sent.message && !isPlaceholder) {
         sentMessages.set(sent.key.id, sent.message);
         if (sentMessages.size > 500) sentMessages.delete(sentMessages.keys().next().value);
       }
@@ -91,6 +101,21 @@ export async function connect(onSocket: (sock: any) => void): Promise<void> {
     };
 
     sock.ev.on('creds.update', saveCreds);
+
+    // Repeated "cannot decrypt" from one person means their session is broken
+    const failures = new Map<string, number>();
+    sock.ev.on('messages.upsert', async ({ messages }: any) => {
+      for (const msg of messages) {
+        if (msg.messageStubType !== proto.WebMessageInfo.StubType.CIPHERTEXT) continue;
+        const user = String(msg.key.participant || msg.key.remoteJid || '').split('@')[0].split(':')[0];
+        if (!/^\d+$/.test(user)) continue;
+        const count = (failures.get(user) || 0) + 1;
+        failures.set(user, count % 3);
+        if (count < 3) continue;
+        const removed = await resetSessions(state.keys, user).catch((err) => (console.error('Session reset failed:', err), 0));
+        console.log(`Could not decrypt messages from ${user}, reset ${removed} session(s).`);
+      }
+    });
     let codeRequested = false;
 
     sock.ev.on('connection.update', async (update: any) => {

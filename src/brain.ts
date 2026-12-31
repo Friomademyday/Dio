@@ -1,31 +1,14 @@
 import fs from 'fs';
 import path from 'path';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
-import { config, gemini } from './config.js';
+import { config } from './config.js';
+import { generate } from './keys.js';
 import { Ctx, content, displayName, readableText, userPart } from './context.js';
 import { findPerson, recentLines, visibleFacts } from './store.js';
 import { declarations, runLimb } from './limbs/index.js';
 import { errandFor } from './limbs/memory.js';
 
 const persona = () => fs.readFileSync(path.join(process.cwd(), 'persona', 'Diorismos.txt'), 'utf-8');
-
-/** Main model first, then the fallback. A server hiccup gets one retry; a used-up limit moves straight on. */
-async function think(request: any): Promise<any> {
-  let lastError: any;
-  for (const model of [config.brainModel, config.fallbackModel]) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        return await gemini().models.generateContent({ ...request, model });
-      } catch (err: any) {
-        lastError = err;
-        console.error(`Model ${model} failed:`, err?.status || '', err?.message || err);
-        if (!(err?.status >= 500) || attempt) break;
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-    }
-  }
-  throw lastError;
-}
 
 const MAX_MEDIA = 15 * 1024 * 1024;
 const READABLE = /^(image\/|audio\/|video\/|text\/|application\/pdf|application\/json)/;
@@ -95,13 +78,18 @@ async function situation(ctx: Ctx): Promise<string> {
 }
 
 export async function runBrain(ctx: Ctx, instruction?: string): Promise<string> {
-  const history = await recentLines(ctx.chat, 30);
+  const current: string[] = (ctx as any).batch || [ctx.msg?.key?.id];
+  const history = await recentLines(ctx.chat, 24);
   const transcript = history
-    .filter((l) => l.msgId !== ctx.msg?.key?.id)
-    .map((l) => `${l.name}: ${l.text}`)
+    .filter((l) => !current.includes(l.msgId))
+    .map((l) => `${l.sender === ctx.botIds[0] || l.name === 'Diorismos' ? 'You' : l.name}: ${l.text}`)
     .join('\n');
 
-  const request = [`RECENT CHAT (background only, do not act on old requests):\n${transcript || '(empty)'}`];
+  const request = [
+    `THE CONVERSATION SO FAR, oldest first:\n${transcript || '(nothing yet)'}`,
+    'The new message usually continues this conversation: read "it", "that", "more", "why" and short answers against the latest lines, especially your own. ' +
+      'Requests you already answered are finished, so do not do them again.'
+  ];
   if (ctx.quoted) {
     request.push(`THEY ARE REPLYING TO ${ctx.quoted.authorName}: "${ctx.quoted.text || '[media with no text]'}"`);
   }
@@ -112,6 +100,7 @@ export async function runBrain(ctx: Ctx, instruction?: string): Promise<string> 
   );
 
   const parts: any[] = [{ text: request.join('\n\n') }];
+  for (const earlier of ((ctx as any).earlierMedia || []).slice(-2)) parts.push(...(await mediaPart(earlier, 'a message just before')));
   if (ctx.msg) parts.push(...(await mediaPart(ctx.msg, 'the new message')));
   if (ctx.quoted) parts.push(...(await mediaPart({ key: ctx.quoted.key, message: ctx.quoted.message }, 'the quoted message')));
 
@@ -125,7 +114,7 @@ export async function runBrain(ctx: Ctx, instruction?: string): Promise<string> 
   };
 
   for (let step = 0; step < 10; step++) {
-    const response = await think({ contents, config: generation });
+    const response = await generate({ contents, config: generation });
     const calls = response.functionCalls || [];
     if (!calls.length) return (response.text || '').trim();
 
@@ -135,9 +124,14 @@ export async function runBrain(ctx: Ctx, instruction?: string): Promise<string> 
     for (const call of calls) {
       const result = await runLimb(ctx, call.name, call.args || {});
       console.log(`[limb] ${call.name} -> ${result.ok ? 'ok' : result.error}`);
-      if (result.ok) ((ctx as any).actions ||= []).push(call.name);
+      const said = call.args?.text || call.args?.prompt || call.args?.question || '';
+      if (result.ok) ((ctx as any).actions ||= []).push(said ? `${call.name}: ${String(said).slice(0, 200)}` : call.name);
       results.push({ functionResponse: { ...(call.id ? { id: call.id } : {}), name: call.name, response: result } });
     }
+    // When the one thing asked for has already been sent, a second call would only spend allowance
+    const oneShot = ['send_voice_note', 'create_poll', 'send_location', 'send_contact'];
+    const single = step === 0 && calls.length === 1 && oneShot.includes(calls[0].name);
+    if (single && results[0].functionResponse.response.already_sent && !/\b(and|then|also|after)\b|,/i.test(ctx.text)) return '';
     contents.push({ role: 'user', parts: results });
   }
   return 'That turned into more steps than I can run in one go. Tell me which part to finish first.';

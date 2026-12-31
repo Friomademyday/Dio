@@ -1,11 +1,11 @@
 import { config } from './config.js';
 import { Ctx, buildContext, content, displayName, forgetGroup, groupInfo, isSelf, loadGroup, memberFor, textOf, toMember, userPart } from './context.js';
 import { runBrain } from './brain.js';
+import { runCommand } from './commands.js';
 import { errandFor, heardBack } from './limbs/memory.js';
 import { claim, collection, getSettings, logLine } from './store.js';
 import { applyFont, plain, render } from './text.js';
 
-const PLACEHOLDER = '_𝖣𝗂𝗈𝗋𝗂𝗌𝗆izing..._';
 const WHATSAPP_LINK = /(chat\.whatsapp\.com\/[A-Za-z0-9]{15,}|whatsapp\.com\/channel\/[A-Za-z0-9]{15,})/i;
 const ANY_LINK = /(https?:\/\/|www\.)\S+|chat\.whatsapp\.com\/\S+|wa\.me\/\S+/i;
 
@@ -60,34 +60,6 @@ export async function announceQuiet(sock: any, now = new Date()): Promise<void> 
   for (const chat of chats) await quietNotice(sock, chat, q.night);
 }
 
-const FILLER = /^(lo+l|lma+o+|ok(ay)?|k|y(es|eah|h|up)?|no+|nah|true|fr|facts|damn|bro|(ha){2,}h?|wow|nice|cool|bet|xd|w|l)$/i;
-const lastReply = new Map<string, number>();
-const groupReplies = new Map<string, number[]>();
-
-/** Decides which messages are worth a model call. Plain code, so deciding costs nothing. */
-function worthAnswering(ctx: Ctx): boolean {
-  if (!ctx.isGroup || ctx.sender.isOwner || ctx.sender.admin) return true;
-
-  const spoken = plain(ctx.text).toLowerCase();
-  const calledOut =
-    ctx.mentions.some((m) => isSelf(ctx, m)) || config.botNames.some((name) => spoken.includes(name));
-  const words = spoken.replace(/@\d+/g, '').replace(/[^\p{L}\p{N}?\s]/gu, '').trim();
-  // Stickers, emoji and one-word reactions aimed at her get left alone
-  if (!calledOut && (!words || FILLER.test(words))) return false;
-  // A reply that neither calls her nor asks anything is answered about half the time
-  if (!calledOut && !words.includes('?') && Math.random() < 0.5) return false;
-
-  const now = Date.now();
-  const person = `${ctx.chat}|${ctx.sender.id}`;
-  if (now - (lastReply.get(person) || 0) < config.memberCooldown * 1000) return false;
-  const recent = (groupReplies.get(ctx.chat) || []).filter((at) => now - at < 600000);
-  if (recent.length >= config.memberBudget) return false;
-
-  lastReply.set(person, now);
-  groupReplies.set(ctx.chat, [...recent, now]);
-  return true;
-}
-
 /** Turns @numbers in a reply into real, tappable mentions. */
 function mentionsIn(ctx: Ctx, text: string): string[] {
   const tags = [...text.matchAll(/@(\d{6,})/g)].map((m) => m[1]);
@@ -101,76 +73,98 @@ async function remember(ctx: Ctx, msgId: string, sender: string, name: string, t
   if (text) await logLine({ chat: ctx.chat, msgId, sender, name, text: plain(text).slice(0, 1000), at: new Date() });
 }
 
-/** The note kept in chat memory, so a finished request is never mistaken for a pending one. */
+/** What goes into chat memory: what she said, plus what she did. */
 function record(ctx: Ctx, reply: string): string {
-  const request = plain(ctx.text || '[media]').slice(0, 80);
   const actions: string[] = (ctx as any).actions || [];
-  return `(answered ${ctx.sender.name}'s "${request}"${actions.length ? `, done: ${actions.join(', ')}` : ''}) ${reply}`.trim();
+  return `${reply}${actions.length ? ` [did: ${actions.join('; ')}]` : ''}`.trim() || '[sent what was asked]';
 }
+
+const WANTS_VOICE = /\b(vn|voice ?(note|message))\b/i;
 
 async function respond(ctx: Ctx, instruction?: string): Promise<void> {
   const { sock, chat } = ctx;
   const quoted = ctx.msg ? { quoted: ctx.msg } : {};
-  let placeholder: any;
-  let typing: any;
+  let showing: any;
   try {
-    if (ctx.msg) {
-      await sock.readMessages([ctx.msg.key]);
-      // Groups get the "typing..." indicator, which can never pile up as messages
-      if (!ctx.isGroup) placeholder = await sock.sendMessage(chat, { text: PLACEHOLDER }, quoted);
-      else {
-        const show = () => sock.sendPresenceUpdate('composing', chat).catch(() => undefined);
-        await show();
-        typing = setInterval(show, 8000);
-      }
-    }
+    if (ctx.msg) await sock.readMessages([ctx.msg.key]);
+    // Only WhatsApp's own "typing..." or "recording audio..." is shown, never a placeholder message
+    (ctx as any).presence = WANTS_VOICE.test(ctx.text) ? 'recording' : 'composing';
+    const show = () => sock.sendPresenceUpdate((ctx as any).presence, chat).catch(() => undefined);
+    await show();
+    showing = setInterval(show, 8000);
+
     let reply = await runBrain(ctx, instruction);
     if (/^\[?silent\]?$/i.test(reply)) reply = '';
-
-    if (!reply) {
-      if (!ctx.delivered) reply = 'Done.';
-      else {
-        if (placeholder) await sock.sendMessage(chat, { delete: placeholder.key });
-        await remember(ctx, `bot-${Date.now()}`, ctx.botIds[0], 'Diorismos', record(ctx, ''));
-        return;
-      }
-    }
-
-    const text = render(reply);
-    const mentions = mentionsIn(ctx, text);
-    // An edited message cannot notify people, and media sent meanwhile should come first.
-    if (placeholder && !mentions.length && !ctx.delivered) {
-      await sock.sendMessage(chat, { text, edit: placeholder.key });
-    } else {
-      if (placeholder) await sock.sendMessage(chat, { delete: placeholder.key });
-      await sock.sendMessage(chat, { text, mentions }, quoted);
+    if (!reply && !ctx.delivered) reply = 'Done.';
+    if (reply) {
+      const text = render(reply);
+      await sock.sendMessage(chat, { text, mentions: mentionsIn(ctx, text) }, quoted);
     }
     await remember(ctx, `bot-${Date.now()}`, ctx.botIds[0], 'Diorismos', record(ctx, reply));
   } catch (err) {
     console.error('Respond failed:', err);
     const limited = (err as any)?.status === 429;
     // Only Frio is told about limits. Everyone else just gets silence.
-    if (limited && !ctx.sender.isOwner) {
-      if (placeholder) await sock.sendMessage(chat, { delete: placeholder.key });
-      return;
-    }
+    if (limited && !ctx.sender.isOwner) return;
     const text = applyFont(
       limited
-        ? 'I\'ve hit my limit for the moment. Try me again in a bit.'
+        ? 'I\'ve hit my limit on every key. Send \\keys to see them.'
         : 'Something broke on my side while doing that. Give it a moment and send it again.'
     );
-    if (placeholder) await sock.sendMessage(chat, { text, edit: placeholder.key });
+    await sock.sendMessage(chat, { text }, quoted);
   } finally {
-    if (typing) {
-      clearInterval(typing);
+    if (showing) {
+      clearInterval(showing);
       await sock.sendPresenceUpdate('paused', chat).catch(() => undefined);
     }
   }
 }
 
+/** People send one thought as several messages. Wait for them to finish, then answer once. */
+const SETTLE_MS = Number(process.env.SETTLE_MS ?? 4000);
+const waiting = new Map<string, { ctx: Ctx; texts: string[]; ids: string[]; media: any[]; timer: any }>();
+
+function collect(ctx: Ctx, hasMedia: boolean): void {
+  const who = `${ctx.chat}|${ctx.sender.id}`;
+  const held = waiting.get(who);
+  if (held) {
+    clearTimeout(held.timer);
+    if ((held as any).hasMedia) held.media.push(held.ctx.msg);
+    ctx.quoted ||= held.ctx.quoted;
+    ctx.mentions = [...ctx.mentions, ...held.ctx.mentions];
+  }
+  const batch: any = {
+    ctx,
+    texts: [...(held?.texts || []), ctx.text].filter(Boolean),
+    ids: [...(held?.ids || []), ctx.msg.key.id],
+    media: held?.media || [],
+    hasMedia
+  };
+  batch.timer = setTimeout(() => {
+    waiting.delete(who);
+    enqueue(ctx.chat, async () => {
+      batch.ctx.text = batch.texts.join('\n');
+      (batch.ctx as any).batch = batch.ids;
+      (batch.ctx as any).earlierMedia = batch.media;
+      await respond(batch.ctx);
+    });
+  }, SETTLE_MS);
+  waiting.set(who, batch);
+}
+
 async function handle(sock: any, msg: any): Promise<void> {
   const ctx = await buildContext(sock, msg);
   if (!ctx) return;
+
+  // Commands come first: no model, no queue, no quiet hours, and never written to chat memory
+  if (ctx.text.trim().startsWith('\\')) {
+    if (!ctx.sender.isOwner) return;
+    const reply = await runCommand(ctx);
+    // Never quote a message that carries a key
+    const options = /^\\addkey/i.test(ctx.text.trim()) ? {} : { quoted: msg };
+    if (reply) await sock.sendMessage(ctx.chat, { text: reply }, options);
+    return;
+  }
 
   if (ctx.isGroup && ctx.botIsAdmin && !ctx.sender.admin && !ctx.sender.isOwner) {
     const { antilink } = await getSettings(ctx.chat);
@@ -185,7 +179,10 @@ async function handle(sock: any, msg: any): Promise<void> {
   const attachment = ['image', 'video', 'audio', 'sticker', 'document'].find((k) => body[`${k}Message`]);
   await remember(ctx, msg.key.id, ctx.sender.id, ctx.sender.name, [attachment ? `[${attachment}]` : '', ctx.text].join(' ').trim());
 
-  if (!ctx.addressed) return;
+  // In groups only admins and Frio get answers
+  if (ctx.isGroup && !ctx.sender.admin && !ctx.sender.isOwner) return;
+  // A follow-up with no tag still belongs to the message they are in the middle of sending
+  if (!ctx.addressed && !waiting.has(`${ctx.chat}|${ctx.sender.id}`)) return;
   const errand = await errandFor(ctx);
   if (errand) await heardBack(errand);
   if (!ctx.isGroup && config.dmMode === 'owner' && !ctx.sender.isOwner && !errand) return;
@@ -193,9 +190,7 @@ async function handle(sock: any, msg: any): Promise<void> {
 
   const q = quiet();
   if (q.on) return quietNotice(sock, ctx.chat, q.night, { quoted: msg });
-  if (!worthAnswering(ctx)) return;
-
-  await respond(ctx);
+  collect(ctx, Boolean(attachment));
 }
 
 async function welcome(sock: any, event: any): Promise<void> {
@@ -254,7 +249,7 @@ export function attach(sock: any): void {
       if (seen.has(id) || !sentAt || Date.now() / 1000 - sentAt > 180) continue;
       seen.add(id);
       if (seen.size > 2000) seen.delete(seen.values().next().value as string);
-      enqueue(chat, async () => {
+      enqueue(`in:${chat}`, async () => {
         if (!(await claim(id))) return console.log(`[${INSTANCE}] ${msg.key.id} already handled, skipped`);
         console.log(`[${INSTANCE}] handling ${msg.key.id}`);
         await handle(sock, msg);

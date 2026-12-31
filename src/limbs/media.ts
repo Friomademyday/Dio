@@ -4,7 +4,8 @@ import os from 'os';
 import path from 'path';
 import sharp from 'sharp';
 import webp from 'node-webpmux';
-import { config, gemini } from '../config.js';
+import { config } from '../config.js';
+import { generate } from '../keys.js';
 import { BRITISH_VOICES, speak } from '../voice.js';
 import { render } from '../text.js';
 import { Limb, fail, findMedia, pick, send, str } from './types.js';
@@ -74,7 +75,7 @@ async function paint(prompt: string): Promise<Buffer> {
 }
 
 async function research(prompt: string, tool: any): Promise<{ answer: string; sources: string[] }> {
-  const response = await gemini().models.generateContent({ model: config.brainModel, contents: prompt, config: { tools: [tool] } });
+  const response = await generate({ contents: prompt, config: { tools: [tool] } });
   const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
   return { answer: response.text || '', sources: chunks.slice(0, 3).map((c: any) => c.web?.uri).filter(Boolean) };
 }
@@ -98,6 +99,8 @@ export const mediaLimbs: Limb[] = [
     params: { text: str(), voice: pick(...BRITISH_VOICES) },
     required: ['text'],
     async run(ctx, { text, voice }) {
+      (ctx as any).presence = 'recording';
+      await ctx.sock.sendPresenceUpdate('recording', ctx.chat).catch(() => undefined);
       const speech = await speak(text, voice);
       const opus = await ffmpeg(speech.pcm, 'ogg', VOICE_ARGS, ['-f', 'f32le', '-ar', String(speech.rate), '-ac', '1']);
       await send(ctx, { audio: opus, mimetype: 'audio/ogg; codecs=opus', ptt: true });

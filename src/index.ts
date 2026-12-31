@@ -4,6 +4,8 @@ import { connectStore } from './store.js';
 import { connect, status } from './connection.js';
 import { announceQuiet, attach, quiet, runDueJobs } from './router.js';
 import { runDueErrands } from './limbs/memory.js';
+import { checkKeys, setNotifier } from './keys.js';
+import { render } from './text.js';
 
 async function main(): Promise<void> {
   assertConfig();
@@ -23,11 +25,27 @@ async function main(): Promise<void> {
     attach(sock);
   });
 
+  // Frio hears from her directly, so there is no need to watch Railway
+  const tellOwner = async (text: string) => {
+    if (config.ownerNumber && current) await current.sendMessage(`${config.ownerNumber}@s.whatsapp.net`, { text: render(text) }).catch(() => undefined);
+  };
+  setNotifier(tellOwner);
+  let announced = false;
+  let lastCheck = 0;
+
   let busy = false;
   setInterval(async () => {
     if (busy || status.connection !== 'online') return;
     busy = true;
     try {
+      if (!announced) {
+        announced = true;
+        await tellOwner('I just started up and I\'m online.');
+      }
+      if (Date.now() - lastCheck > 6 * 3600000) {
+        lastCheck = Date.now();
+        await checkKeys();
+      }
       // Reminders and nudges wait until she is back
       if (quiet().on) await announceQuiet(current);
       else {
